@@ -108,7 +108,8 @@ impl ServerHandler for McpOdooHandler {
                     }));
                 };
 
-                match call_tool(&self.pool, &tool, args).await {
+                let limits = self.registry.tool_limits().await;
+                match call_tool(&self.pool, &tool, args, &limits).await {
                     Ok(v) => Ok(v),
                     Err(e) => Ok(json!({
                         "content": [{

@@ -30,6 +30,15 @@ fn max_report_bytes() -> Result<usize, OdooError> {
     Ok(value)
 }
 
+fn check_batch_size(len: usize, max: usize) -> Result<(), OdooError> {
+    if len > max {
+        return Err(OdooError::InvalidResponse(format!(
+            "Batch size limited to {max} records; got {len}. Split it, or raise createBatchMaxRecords in the server settings"
+        )));
+    }
+    Ok(())
+}
+
 fn enforce_report_size(size: usize, limit: usize) -> Result<(), OdooError> {
     if size > limit {
         return Err(OdooError::InvalidResponse(format!(
@@ -128,18 +137,35 @@ impl OdooClientPool {
     }
 }
 
+/// Limits tools run with, from server.json (Nayaka fork).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolLimits {
+    /// Records one create_batch call may create.
+    pub create_batch_max: usize,
+}
+
+impl Default for ToolLimits {
+    fn default() -> Self {
+        Self {
+            create_batch_max: crate::mcp::registry::DEFAULT_CREATE_BATCH_MAX,
+        }
+    }
+}
+
 pub async fn call_tool(
     pool: &OdooClientPool,
     tool: &ToolDef,
     args: Value,
+    limits: &ToolLimits,
 ) -> Result<Value, OdooError> {
-    execute_op(pool, &tool.op, args).await
+    execute_op(pool, &tool.op, args, limits).await
 }
 
 pub async fn execute_op(
     pool: &OdooClientPool,
     op: &OpSpec,
     args: Value,
+    limits: &ToolLimits,
 ) -> Result<Value, OdooError> {
     if is_mutating_op(&op.op_type)
         && let Ok(instance) = req_str(&args, op, "instance")
@@ -168,7 +194,7 @@ pub async fn execute_op(
         "onchange" => op_onchange(pool, op, args).await,
         "list_models" => op_list_models(pool, op, args).await,
         "check_access" => op_check_access(pool, op, args).await,
-        "create_batch" => op_create_batch(pool, op, args).await,
+        "create_batch" => op_create_batch(pool, op, args, limits.create_batch_max).await,
         other => Err(OdooError::InvalidResponse(format!(
             "Unknown op.type: {other}"
         ))),
@@ -869,6 +895,7 @@ async fn op_create_batch(
     pool: &OdooClientPool,
     op: &OpSpec,
     args: Value,
+    max: usize,
 ) -> Result<Value, OdooError> {
     let instance = req_str(&args, op, "instance")?;
     pool.check_write_allowed(&instance)?;
@@ -881,12 +908,8 @@ async fn op_create_batch(
         .as_array()
         .ok_or_else(|| OdooError::InvalidResponse("'values' must be an array".to_string()))?;
 
-    // Limit batch size to 100 to prevent abuse
-    if values_list.len() > 100 {
-        return Err(OdooError::InvalidResponse(
-            "Batch size limited to 100 records".to_string(),
-        ));
-    }
+    // Limit batch size to prevent abuse: server.json's createBatchMaxRecords.
+    check_batch_size(values_list.len(), max)?;
 
     let client = pool
         .get(&instance)
@@ -910,6 +933,13 @@ async fn op_create_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_check_batch_size_allows_up_to_the_limit() {
+        assert!(check_batch_size(500, 500).is_ok());
+        let err = check_batch_size(501, 500).unwrap_err().to_string();
+        assert!(err.contains("limited to 500 records; got 501"), "{err}");
+    }
     use std::collections::HashMap;
 
     fn make_op(map: HashMap<String, String>) -> OpSpec {

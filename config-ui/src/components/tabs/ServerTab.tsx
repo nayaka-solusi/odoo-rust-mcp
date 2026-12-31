@@ -8,6 +8,7 @@ import { TextField } from '../TextField';
 import { StatusMessage } from '../StatusMessage';
 import { PageHeader } from '../PageHeader';
 import type { ServerConfig } from '../../types';
+import { BATCH_DEFAULT, BATCH_KEY, BATCH_MAX, batchLimitProblem } from '../../limits';
 
 export function ServerTab() {
   const { load, save, status, loading } = useConfig('server');
@@ -15,6 +16,8 @@ export function ServerTab() {
   const [instructions, setInstructions] = useState('');
   const [protocolVersionDefault, setProtocolVersionDefault] = useState('');
   const [customFields, setCustomFields] = useState<{ key: string; value: string }[]>([]);
+  const [batchMax, setBatchMax] = useState('');
+  const batchProblem = batchLimitProblem(batchMax);
 
   useEffect(() => {
     loadServer();
@@ -26,9 +29,12 @@ export function ServerTab() {
       setServerName(data.serverName || '');
       setInstructions(data.instructions || '');
       setProtocolVersionDefault(data.protocolVersionDefault || '');
+      setBatchMax(data[BATCH_KEY] == null ? '' : String(data[BATCH_KEY]));
 
       const customEntries = Object.entries(data)
-        .filter(([key]) => !['serverName', 'instructions', 'protocolVersionDefault'].includes(key))
+        .filter(
+          ([key]) => !['serverName', 'instructions', 'protocolVersionDefault', BATCH_KEY].includes(key),
+        )
         .map(([key, value]) => ({ key, value: String(value) }));
       setCustomFields(customEntries);
     } catch (error) {
@@ -37,6 +43,7 @@ export function ServerTab() {
   };
 
   const handleSave = async () => {
+    if (batchProblem) return;
     try {
       const config: ServerConfig = {};
 
@@ -50,6 +57,7 @@ export function ServerTab() {
           config[key.trim()] = value;
         }
       });
+      if (batchMax.trim()) config[BATCH_KEY] = Number(batchMax.trim());
 
       await save(config);
       await loadServer();
@@ -92,7 +100,7 @@ export function ServerTab() {
           variant="primary"
           size="md"
           icon={<Save size={14} />}
-          disabled={loading}
+          disabled={loading || batchProblem !== undefined}
           loading={loading}
         >
           Save Changes
@@ -141,6 +149,38 @@ export function ServerTab() {
                 mono
                 containerClassName="sm:w-72"
               />
+            </Field>
+          </Card>
+
+          {/* Limits (Nayaka fork) */}
+          <Card
+            title="Limits"
+            description="How much one tool call may do. Saved changes apply to the next call."
+            divided
+          >
+            <Field
+              label="Max records per batch create"
+              help={`Records one odoo_create_batch call may create, 1 to ${BATCH_MAX}. Each record is one call to Odoo, so a large batch takes a while. Empty: ${BATCH_DEFAULT}.`}
+              htmlFor="createBatchMaxRecords"
+            >
+              <TextField
+                id="createBatchMaxRecords"
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={BATCH_MAX}
+                value={batchMax}
+                onChange={(e) => setBatchMax(e.target.value)}
+                placeholder={String(BATCH_DEFAULT)}
+                aria-invalid={batchProblem !== undefined}
+                aria-describedby={batchProblem ? 'createBatchMaxRecords-problem' : undefined}
+                containerClassName="sm:w-40"
+              />
+              {batchProblem && (
+                <p id="createBatchMaxRecords-problem" role="alert" className="mt-1.5 text-[12px] text-down">
+                  {batchProblem}
+                </p>
+              )}
             </Field>
           </Card>
 

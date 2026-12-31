@@ -1334,7 +1334,7 @@ Decoded result (shape):
 }
 ```
 
-Bulk create records (max 100):
+Bulk create records (at most `createBatchMaxRecords` from server.json, 100 by default):
 
 ```json
 {

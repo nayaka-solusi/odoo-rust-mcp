@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::mcp::prompts::Prompt;
+use crate::mcp::tools::ToolLimits;
 
 // Embedded seed defaults (used when target files are missing).
 const DEFAULT_TOOLS_JSON: &str = include_str!("../../config-defaults/tools.json");
@@ -32,6 +33,62 @@ struct ServerConfigFile {
     instructions: String,
     #[serde(rename = "protocolVersionDefault")]
     protocol_version_default: Option<String>,
+    /// Records one create_batch call may create (Nayaka fork); see `create_batch_max`.
+    #[serde(rename = "createBatchMaxRecords", default)]
+    create_batch_max_records: Option<Value>,
+}
+
+/// Records one create_batch call may create when server.json sets none.
+pub const DEFAULT_CREATE_BATCH_MAX: usize = 100;
+/// The most server.json may allow: each record is one call to Odoo.
+pub const ABSOLUTE_CREATE_BATCH_MAX: usize = 10_000;
+
+/// server.json's `createBatchMaxRecords` (Nayaka fork): a whole number from 1 to
+/// ABSOLUTE_CREATE_BATCH_MAX, or such a number as a string, as the config UI's
+/// custom fields save values; absent or null, DEFAULT_CREATE_BATCH_MAX.
+pub fn create_batch_max(value: Option<&Value>) -> Result<usize, String> {
+    let parsed = match value {
+        None | Some(Value::Null) => return Ok(DEFAULT_CREATE_BATCH_MAX),
+        Some(Value::Number(n)) => n.as_u64().map(|n| n as usize),
+        Some(Value::String(s)) => s.trim().parse::<usize>().ok(),
+        Some(_) => None,
+    };
+    parsed
+        .filter(|n| (1..=ABSOLUTE_CREATE_BATCH_MAX).contains(n))
+        .ok_or_else(|| {
+            format!(
+                "createBatchMaxRecords must be a whole number from 1 to {ABSOLUTE_CREATE_BATCH_MAX}"
+            )
+        })
+}
+
+/// A create_batch tool's schema with its limit: `maxItems` on the values array, and
+/// "(max N)" in its description, so clients split larger batches themselves.
+fn with_batch_limit(tool: &ToolDef, max: usize) -> Value {
+    let mut schema = tool.input_schema.clone();
+    let Some(field) = tool
+        .op
+        .map
+        .get("values")
+        .and_then(|p| p.strip_prefix('/'))
+        .filter(|f| !f.contains('/'))
+    else {
+        return schema;
+    };
+    if let Some(values) = schema
+        .get_mut("properties")
+        .and_then(|p| p.get_mut(field))
+        .and_then(Value::as_object_mut)
+    {
+        values.insert("maxItems".to_string(), Value::from(max));
+        if let Some(Value::String(text)) = values.get_mut("description")
+            && let Some(start) = text.find("(max ")
+            && let Some(len) = text[start..].find(')')
+        {
+            *text = format!("{}(max {max}){}", &text[..start], &text[start + len + 1..]);
+        }
+    }
+    schema
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -67,6 +124,7 @@ struct RegistryState {
     prompts_by_name: HashMap<String, Prompt>,
     prompt_order: Vec<String>,
     server: ServerConfigFile,
+    limits: ToolLimits,
 }
 
 impl RegistryState {
@@ -80,7 +138,9 @@ impl RegistryState {
                 server_name: "odoo-rust-mcp".to_string(),
                 instructions: "Odoo MCP server".to_string(),
                 protocol_version_default: Some("2025-11-05".to_string()),
+                create_batch_max_records: None,
             },
+            limits: ToolLimits::default(),
         }
     }
 }
@@ -213,13 +273,23 @@ impl Registry {
             .iter()
             .filter(|t| guards_allow(t.guards.as_ref()))
             .map(|t| {
+                let schema = if t.op.op_type == "create_batch" {
+                    with_batch_limit(t, st.limits.create_batch_max)
+                } else {
+                    t.input_schema.clone()
+                };
                 serde_json::json!({
                     "name": t.name,
                     "description": t.description,
-                    "inputSchema": t.input_schema
+                    "inputSchema": schema
                 })
             })
             .collect()
+    }
+
+    /// The limits tools run with, from server.json.
+    pub async fn tool_limits(&self) -> ToolLimits {
+        self.state.read().await.limits.clone()
     }
 
     pub async fn get_tool(&self, name: &str) -> Option<ToolDef> {
@@ -251,6 +321,10 @@ impl Registry {
         let tools = load_tools_file(&self.tools_path)?;
         let prompts = load_prompts_file(&self.prompts_path)?;
         let server = load_server_file(&self.server_path)?;
+        let limits = ToolLimits {
+            create_batch_max: create_batch_max(server.create_batch_max_records.as_ref())
+                .map_err(|e| anyhow::anyhow!("server.json: {e}"))?,
+        };
 
         // Validate and build maps.
         let mut tool_by_name = HashMap::new();
@@ -284,6 +358,7 @@ impl Registry {
         st.prompts_by_name = prompts_by_name;
         st.prompt_order = prompt_order;
         st.server = server;
+        st.limits = limits;
 
         info!(path = %self.tools_path.display(), "tools config loaded");
         info!(path = %self.prompts_path.display(), "prompts config loaded");
@@ -474,6 +549,87 @@ mod tests {
                 .is_err(),
             "reading config triggered another reload"
         );
+    }
+
+    #[test]
+    fn test_create_batch_max_reads_numbers_and_ui_strings() {
+        assert_eq!(create_batch_max(None), Ok(DEFAULT_CREATE_BATCH_MAX));
+        assert_eq!(
+            create_batch_max(Some(&json!(null))),
+            Ok(DEFAULT_CREATE_BATCH_MAX)
+        );
+        assert_eq!(create_batch_max(Some(&json!(500))), Ok(500));
+        // The config UI's custom fields save every value as a string.
+        assert_eq!(create_batch_max(Some(&json!(" 250 "))), Ok(250));
+        assert_eq!(create_batch_max(Some(&json!(10_000))), Ok(10_000));
+        for bad in [
+            json!(0),
+            json!(10_001),
+            json!(-5),
+            json!(1.5),
+            json!("many"),
+            json!(true),
+        ] {
+            assert!(create_batch_max(Some(&bad)).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_server_json_sets_the_batch_limit_tools_run_and_list_with() {
+        let dir = TempDir::new().unwrap();
+        // A create_batch tool without the default's guard on ODOO_ENABLE_WRITE_TOOLS.
+        std::fs::write(
+            dir.path().join("tools.json"),
+            json!({"tools": [{
+                "name": "odoo_create_batch",
+                "description": "Create records",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "values": {
+                            "type": "array",
+                            "items": { "type": "object" },
+                            "description": "Array of value objects to create (max 100)"
+                        }
+                    }
+                },
+                "op": { "type": "create_batch", "map": { "values": "/values" } }
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let registry = watched_registry(dir.path()).await;
+        assert_eq!(registry.tool_limits().await.create_batch_max, 100);
+
+        let path = dir.path().join("server.json");
+        std::fs::write(
+            &path,
+            r#"{"serverName":"limited","instructions":"t","createBatchMaxRecords":"500"}"#,
+        )
+        .unwrap();
+        wait_for_server_name(&registry, "limited").await;
+        assert_eq!(registry.tool_limits().await.create_batch_max, 500);
+        let tools = registry.list_tools().await;
+        let batch = tools
+            .iter()
+            .find(|t| t["name"] == "odoo_create_batch")
+            .expect("the tools have odoo_create_batch");
+        let values = &batch["inputSchema"]["properties"]["values"];
+        assert_eq!(values["maxItems"], json!(500));
+        assert_eq!(
+            values["description"],
+            json!("Array of value objects to create (max 500)")
+        );
+
+        // A value out of range is refused: the last good limit stays.
+        std::fs::write(
+            &path,
+            r#"{"serverName":"too-many","instructions":"t","createBatchMaxRecords":20000}"#,
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(registry.server_name().await, "limited");
+        assert_eq!(registry.tool_limits().await.create_batch_max, 500);
     }
 
     #[test]

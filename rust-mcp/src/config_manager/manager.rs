@@ -440,6 +440,10 @@ impl ConfigManager {
         if !config.is_object() {
             return Ok(ConfigResult::error("Server config must be a JSON object"));
         }
+        if let Err(e) = crate::mcp::registry::create_batch_max(config.get("createBatchMaxRecords"))
+        {
+            return Ok(ConfigResult::error(e));
+        }
 
         // Create backup before modifying
         let backup = self.backup_file(&path);

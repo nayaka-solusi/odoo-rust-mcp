@@ -76,9 +76,12 @@ Server metadata and settings:
 {
   "serverName": "odoo-rust-mcp",
   "instructions": "Odoo MCP server with hot reload support",
-  "protocolVersionDefault": "2025-11-05"
+  "protocolVersionDefault": "2025-11-05",
+  "createBatchMaxRecords": 100
 }
 ```
+
+`createBatchMaxRecords` (optional, 1 to 10000, default 100) is how many records one `odoo_create_batch` call may create; the Server tab sets it under **Limits**. A saved change applies to the next call, and `tools/list` shows it as the values array's `maxItems`.
 
 #### 3. **Tools** 🛠️
 Available tools and their schemas (read-only by default):
